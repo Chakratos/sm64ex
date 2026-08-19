@@ -7,6 +7,7 @@
 
 #define MAX_BINDS  3
 #define MAX_VOLUME 127
+#define MAX_CONTROLLER_SLOTS 8
 
 typedef struct {
     unsigned int x, y, w, h;
@@ -39,6 +40,7 @@ extern unsigned int configKeyStickLeft[];
 extern unsigned int configKeyStickRight[];
 extern unsigned int configStickDeadzone;
 extern unsigned int configRumbleStrength;
+extern unsigned int configControllerIndex;
 #ifdef EXTERNAL_DATA
 extern bool         configPrecacheRes;
 #endif
