@@ -3,8 +3,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include <stdlib.h>
-#include <string.h>
+#include <limits.h>
 #include <math.h>
 
 #include <SDL2/SDL.h>
@@ -29,16 +28,7 @@
 #define MAX_MOUSEBUTTONS 8 // arbitrary
 #define MAX_JOYBUTTONS 32  // arbitrary; includes virtual keys for triggers
 #define AXIS_THRESHOLD (30 * 256)
-
-// Controller selection for multi-instance / same-PC Archipelago setups.
-// SM64AP_CONTROLLER values:
-//   unset / auto : preserve legacy behavior and use the first SDL game controller
-//   1..8         : use that game-controller slot strictly (no fallback to slot 1)
-//   detect       : wait for a button press or strong stick movement on any pad,
-//                  then lock this process to that controller slot
-#define MAX_CONTROLLER_SLOTS 8
-#define CONTROLLER_SELECT_AXIS_THRESHOLD 24576
-#define CONTROLLER_ENV_NAME "SM64AP_CONTROLLER"
+#define CONTROLLER_IDENTIFY_AXIS_THRESHOLD 24576
 
 int mouse_x;
 int mouse_y;
@@ -51,23 +41,16 @@ static bool init_ok;
 static bool haptics_enabled;
 static SDL_GameController *sdl_cntrl;
 static SDL_Haptic *sdl_haptic;
+static unsigned int opened_controller_slot;
+static unsigned int applied_controller_slot = UINT_MAX;
+static unsigned int last_missing_controller_slot = UINT_MAX;
 
-enum ControllerSelectionMode {
-    CONTROLLER_SELECT_AUTO,
-    CONTROLLER_SELECT_SLOT,
-    CONTROLLER_SELECT_DETECT,
-};
-
-static enum ControllerSelectionMode controller_selection_mode = CONTROLLER_SELECT_AUTO;
-static int configured_controller_slot = 0; // 1-based among SDL game controllers, 0 = auto
-static int opened_controller_slot = 0;
-static int last_missing_controller_slot = 0;
-
-// Handles used only while SM64AP_CONTROLLER=detect is waiting for an identifying input.
-static SDL_GameController *selector_controllers[MAX_CONTROLLER_SLOTS] = { NULL };
-static bool selector_owns_controller[MAX_CONTROLLER_SLOTS] = { false };
-static int selector_highest_slot = 0;
-static bool selector_waiting_for_neutral = true;
+static SDL_GameController *identify_controllers[MAX_CONTROLLER_SLOTS] = { NULL };
+static unsigned int identify_highest_slot;
+static int identify_known_joystick_count = -1;
+static bool identify_active;
+static bool identify_waiting_for_neutral;
+static bool wait_for_selected_neutral;
 
 static u32 num_joy_binds = 0;
 static u32 num_mouse_binds = 0;
@@ -117,16 +100,30 @@ static void controller_sdl_bind(void) {
     controller_add_binds(START_BUTTON, configKeyStart);
 }
 
-static void controller_sdl_selector_cleanup(void) {
-    for (int i = 0; i < MAX_CONTROLLER_SLOTS; ++i) {
-        if (selector_controllers[i] != NULL && selector_owns_controller[i]) {
-            SDL_GameControllerClose(selector_controllers[i]);
-        }
-        selector_controllers[i] = NULL;
-        selector_owns_controller[i] = false;
+static void controller_sdl_close_active(void) {
+    if (sdl_haptic != NULL) {
+        SDL_HapticClose(sdl_haptic);
+        sdl_haptic = NULL;
     }
-    selector_highest_slot = 0;
-    selector_waiting_for_neutral = true;
+    if (sdl_cntrl != NULL) {
+        SDL_GameControllerClose(sdl_cntrl);
+        sdl_cntrl = NULL;
+    }
+    opened_controller_slot = 0;
+    bzero(joy_buttons, sizeof(joy_buttons));
+    last_joybutton = VK_INVALID;
+}
+
+static void controller_sdl_identify_cleanup(void) {
+    for (unsigned int i = 0; i < MAX_CONTROLLER_SLOTS; ++i) {
+        if (identify_controllers[i] != NULL) {
+            SDL_GameControllerClose(identify_controllers[i]);
+            identify_controllers[i] = NULL;
+        }
+    }
+    identify_highest_slot = 0;
+    identify_known_joystick_count = -1;
+    identify_waiting_for_neutral = true;
 }
 
 static bool controller_sdl_has_identifying_input(SDL_GameController *controller) {
@@ -142,7 +139,7 @@ static bool controller_sdl_has_identifying_input(SDL_GameController *controller)
 
     for (int axis = 0; axis < SDL_CONTROLLER_AXIS_MAX; ++axis) {
         const Sint16 value = SDL_GameControllerGetAxis(controller, (SDL_GameControllerAxis)axis);
-        if (value <= -CONTROLLER_SELECT_AXIS_THRESHOLD || value >= CONTROLLER_SELECT_AXIS_THRESHOLD) {
+        if (value <= -CONTROLLER_IDENTIFY_AXIS_THRESHOLD || value >= CONTROLLER_IDENTIFY_AXIS_THRESHOLD) {
             return true;
         }
     }
@@ -150,11 +147,12 @@ static bool controller_sdl_has_identifying_input(SDL_GameController *controller)
     return false;
 }
 
-static void controller_sdl_selector_open(void) {
-    controller_sdl_selector_cleanup();
+static void controller_sdl_identify_open(void) {
+    controller_sdl_identify_cleanup();
 
-    int slot = 0;
-    for (int device_index = 0; device_index < SDL_NumJoysticks(); ++device_index) {
+    unsigned int slot = 0;
+    const int joystick_count = SDL_NumJoysticks();
+    for (int device_index = 0; device_index < joystick_count; ++device_index) {
         if (!SDL_IsGameController(device_index)) {
             continue;
         }
@@ -164,52 +162,53 @@ static void controller_sdl_selector_open(void) {
             break;
         }
 
-        SDL_GameController *controller = NULL;
-        const SDL_JoystickID instance_id = SDL_JoystickGetDeviceInstanceID(device_index);
-        if (instance_id >= 0) {
-            controller = SDL_GameControllerFromInstanceID(instance_id);
-        }
-
-        if (controller == NULL) {
-            controller = SDL_GameControllerOpen(device_index);
-            selector_owns_controller[slot - 1] = (controller != NULL);
-        }
-
-        selector_controllers[slot - 1] = controller;
-        selector_highest_slot = slot;
-
-        if (controller != NULL) {
-            printf("controller slot %d: %s\n", slot, SDL_GameControllerName(controller));
+        identify_controllers[slot - 1] = SDL_GameControllerOpen(device_index);
+        identify_highest_slot = slot;
+        if (identify_controllers[slot - 1] != NULL) {
+            printf("controller slot %u: %s\n", slot, SDL_GameControllerName(identify_controllers[slot - 1]));
         }
     }
 
-    selector_waiting_for_neutral = true;
-    printf("SM64AP controller detect: release all controllers, then press a button or move a stick on the controller this SM64 instance should use.\n");
+    identify_known_joystick_count = joystick_count;
+    identify_waiting_for_neutral = true;
 }
 
-static int controller_sdl_selector_poll(void) {
-    if (selector_highest_slot == 0) {
-        controller_sdl_selector_open();
-        if (selector_highest_slot == 0) {
-            return 0;
-        }
+void controller_sdl_begin_identify(void) {
+    if (!init_ok) {
+        return;
+    }
+
+    controller_sdl_close_active();
+    controller_sdl_identify_open();
+    wait_for_selected_neutral = false;
+    identify_active = true;
+    printf("controller identify: release all controllers, then press a button or move a stick on the controller to use\n");
+}
+
+bool controller_sdl_is_identifying(void) {
+    return identify_active;
+}
+
+static unsigned int controller_sdl_identify_poll(void) {
+    if (SDL_NumJoysticks() != identify_known_joystick_count) {
+        controller_sdl_identify_open();
     }
 
     SDL_GameControllerUpdate();
 
     bool any_input = false;
-    for (int i = 0; i < selector_highest_slot; ++i) {
-        if (controller_sdl_has_identifying_input(selector_controllers[i])) {
+    for (unsigned int i = 0; i < identify_highest_slot; ++i) {
+        if (controller_sdl_has_identifying_input(identify_controllers[i])) {
             any_input = true;
             break;
         }
     }
 
-    // The button used to launch the game (or another already-held input) must not
-    // accidentally select a controller. Arm detection only after all pads are neutral.
-    if (selector_waiting_for_neutral) {
+    // The A press that started detection (or another held input) must not select
+    // a controller. Arm only once every controller is neutral.
+    if (identify_waiting_for_neutral) {
         if (!any_input) {
-            selector_waiting_for_neutral = false;
+            identify_waiting_for_neutral = false;
         }
         return 0;
     }
@@ -218,44 +217,13 @@ static int controller_sdl_selector_poll(void) {
         return 0;
     }
 
-    for (int i = 0; i < selector_highest_slot; ++i) {
-        if (controller_sdl_has_identifying_input(selector_controllers[i])) {
+    for (unsigned int i = 0; i < identify_highest_slot; ++i) {
+        if (controller_sdl_has_identifying_input(identify_controllers[i])) {
             return i + 1;
         }
     }
 
     return 0;
-}
-
-static void controller_sdl_configure_selection(void) {
-    const char *value = getenv(CONTROLLER_ENV_NAME);
-    if (value == NULL || value[0] == '\0' || strcmp(value, "auto") == 0) {
-        controller_selection_mode = CONTROLLER_SELECT_AUTO;
-        configured_controller_slot = 0;
-        return;
-    }
-
-    if (strcmp(value, "detect") == 0 || strcmp(value, "identify") == 0 || strcmp(value, "prompt") == 0) {
-        controller_selection_mode = CONTROLLER_SELECT_DETECT;
-        configured_controller_slot = 0;
-        controller_sdl_selector_open();
-        return;
-    }
-
-    char *end = NULL;
-    const long slot = strtol(value, &end, 10);
-    if (end != value && end != NULL && *end == '\0' && slot >= 1 && slot <= MAX_CONTROLLER_SLOTS) {
-        controller_selection_mode = CONTROLLER_SELECT_SLOT;
-        configured_controller_slot = (int)slot;
-        printf("SM64AP controller selection: strictly using controller slot %d.\n", configured_controller_slot);
-        return;
-    }
-
-    fprintf(stderr,
-            "Invalid %s='%s'. Expected auto, detect, or a controller slot from 1 to %d. Falling back to auto.\n",
-            CONTROLLER_ENV_NAME, value, MAX_CONTROLLER_SLOTS);
-    controller_selection_mode = CONTROLLER_SELECT_AUTO;
-    configured_controller_slot = 0;
 }
 
 static void controller_sdl_init(void) {
@@ -286,8 +254,12 @@ static void controller_sdl_init(void) {
 
     SDL_GetRelativeMouseState(&mouse_x, &mouse_y);
 
+    if (configControllerIndex > MAX_CONTROLLER_SLOTS) {
+        fprintf(stderr, "controller_index %u is out of range; resetting to Auto\n", configControllerIndex);
+        configControllerIndex = 0;
+    }
+
     controller_sdl_bind();
-    controller_sdl_configure_selection();
 
     init_ok = true;
 }
@@ -312,21 +284,9 @@ static SDL_Haptic *controller_sdl_init_haptics(const int joy) {
     return hap;
 }
 
-static void controller_sdl_close_active(void) {
-    if (sdl_haptic != NULL) {
-        SDL_HapticClose(sdl_haptic);
-        sdl_haptic = NULL;
-    }
-    if (sdl_cntrl != NULL) {
-        SDL_GameControllerClose(sdl_cntrl);
-        sdl_cntrl = NULL;
-    }
-    opened_controller_slot = 0;
-}
-
 static bool controller_sdl_open_selected(void) {
-    const int requested_slot = controller_selection_mode == CONTROLLER_SELECT_SLOT ? configured_controller_slot : 0;
-    int slot = 0;
+    const unsigned int requested_slot = configControllerIndex;
+    unsigned int slot = 0;
 
     for (int device_index = 0; device_index < SDL_NumJoysticks(); ++device_index) {
         if (!SDL_IsGameController(device_index)) {
@@ -341,22 +301,25 @@ static bool controller_sdl_open_selected(void) {
         sdl_cntrl = SDL_GameControllerOpen(device_index);
         if (sdl_cntrl != NULL) {
             opened_controller_slot = slot;
-            last_missing_controller_slot = 0;
+            applied_controller_slot = requested_slot;
+            last_missing_controller_slot = UINT_MAX;
             sdl_haptic = controller_sdl_init_haptics(device_index);
-            printf("using controller slot %d: %s\n", opened_controller_slot, SDL_GameControllerName(sdl_cntrl));
+            printf("using controller slot %u: %s\n", opened_controller_slot, SDL_GameControllerName(sdl_cntrl));
             return true;
         }
 
-        // In auto mode keep looking if a controller that SDL claimed was usable failed to open.
+        // Auto keeps searching if a controller that SDL considered compatible
+        // fails to open. A fixed slot is strict and never falls back.
         if (requested_slot == 0) {
             continue;
         }
         break;
     }
 
+    applied_controller_slot = requested_slot;
     if (requested_slot != 0 && last_missing_controller_slot != requested_slot) {
         fprintf(stderr,
-                "controller slot %d is not available; strict selection will not fall back to another controller.\n",
+                "controller slot %u is not available; strict selection will not fall back to another controller\n",
                 requested_slot);
         last_missing_controller_slot = requested_slot;
     }
@@ -394,16 +357,23 @@ static void controller_sdl_read(OSContPad *pad) {
 
     SDL_GameControllerUpdate();
 
-    if (controller_selection_mode == CONTROLLER_SELECT_DETECT) {
-        const int detected_slot = controller_sdl_selector_poll();
+    if (identify_active) {
+        const unsigned int detected_slot = controller_sdl_identify_poll();
         if (detected_slot != 0) {
-            configured_controller_slot = detected_slot;
-            controller_selection_mode = CONTROLLER_SELECT_SLOT;
-            printf("SM64AP controller detect: selected controller slot %d.\n", detected_slot);
-            controller_sdl_selector_cleanup();
+            configControllerIndex = detected_slot;
+            identify_active = false;
+            controller_sdl_identify_cleanup();
+            applied_controller_slot = UINT_MAX;
+            wait_for_selected_neutral = true;
+            printf("controller identify: selected controller slot %u\n", detected_slot);
         }
-        // Consume the identifying input. Game input begins on the following frame.
+        // Consume the identifying input. Normal controller input resumes next frame.
         return;
+    }
+
+    if (applied_controller_slot != configControllerIndex) {
+        controller_sdl_close_active();
+        applied_controller_slot = configControllerIndex;
     }
 
     if (sdl_cntrl != NULL && !SDL_GameControllerGetAttached(sdl_cntrl)) {
@@ -414,6 +384,17 @@ static void controller_sdl_read(OSContPad *pad) {
         if (!controller_sdl_open_selected()) {
             return;
         }
+    }
+
+    // Do not let the input used for identification immediately activate an
+    // option in the menu. Resume only after the selected controller is neutral.
+    if (wait_for_selected_neutral) {
+        if (controller_sdl_has_identifying_input(sdl_cntrl)) {
+            return;
+        }
+        wait_for_selected_neutral = false;
+        bzero(joy_buttons, sizeof(joy_buttons));
+        return;
     }
 
     int16_t leftx = SDL_GameControllerGetAxis(sdl_cntrl, SDL_CONTROLLER_AXIS_LEFTX);
@@ -531,7 +512,8 @@ static u32 controller_sdl_rawkey(void) {
 }
 
 static void controller_sdl_shutdown(void) {
-    controller_sdl_selector_cleanup();
+    identify_active = false;
+    controller_sdl_identify_cleanup();
 
     if (SDL_WasInit(SDL_INIT_GAMECONTROLLER)) {
         controller_sdl_close_active();
