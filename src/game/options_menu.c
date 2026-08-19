@@ -21,6 +21,9 @@
 #include "pc/cheats.h"
 #include "pc/configfile.h"
 #include "pc/controller/controller_api.h"
+#ifdef CAPI_SDL2
+#include "pc/controller/controller_sdl.h"
+#endif
 
 #include <stdbool.h>
 #include "../../include/libc/stdlib.h"
@@ -128,6 +131,38 @@ static const u8 bindStr[][32] = {
     { TEXT_OPT_RUMBLE },
 };
 
+#ifdef CAPI_SDL2
+static const u8 controllerOptionStr[][32] = {
+    { TEXT_OPT_CONTROLLER },
+    { TEXT_OPT_IDENTIFY_CONTROLLER },
+    { TEXT_OPT_IDENTIFY_PROMPT },
+};
+
+static const u8 controllerChoiceStr[][32] = {
+    { TEXT_OPT_AUTO },
+    { TEXT_OPT_CONTROLLER1 },
+    { TEXT_OPT_CONTROLLER2 },
+    { TEXT_OPT_CONTROLLER3 },
+    { TEXT_OPT_CONTROLLER4 },
+    { TEXT_OPT_CONTROLLER5 },
+    { TEXT_OPT_CONTROLLER6 },
+    { TEXT_OPT_CONTROLLER7 },
+    { TEXT_OPT_CONTROLLER8 },
+};
+
+static const u8 *controllerChoices[] = {
+    controllerChoiceStr[0],
+    controllerChoiceStr[1],
+    controllerChoiceStr[2],
+    controllerChoiceStr[3],
+    controllerChoiceStr[4],
+    controllerChoiceStr[5],
+    controllerChoiceStr[6],
+    controllerChoiceStr[7],
+    controllerChoiceStr[8],
+};
+#endif
+
 static const u8 *filterChoices[] = {
     optsVideoStr[2],
     optsVideoStr[3],
@@ -218,6 +253,12 @@ static void optvideo_apply(UNUSED struct Option *self, s32 arg) {
     if (!arg) configWindow.settings_changed = true;
 }
 
+#ifdef CAPI_SDL2
+static void optcontrols_identify_controller(UNUSED struct Option *self, s32 arg) {
+    if (!arg) controller_sdl_begin_identify();
+}
+#endif
+
 /* submenu option lists */
 
 #ifdef BETTERCAMERA
@@ -236,6 +277,10 @@ static struct Option optsCamera[] = {
 #endif
 
 static struct Option optsControls[] = {
+#ifdef CAPI_SDL2
+    DEF_OPT_CHOICE( controllerOptionStr[0], &configControllerIndex, controllerChoices ),
+    DEF_OPT_BUTTON( controllerOptionStr[1], optcontrols_identify_controller ),
+#endif
     DEF_OPT_BIND( bindStr[ 2], configKeyA ),
     DEF_OPT_BIND( bindStr[ 3], configKeyB ),
     DEF_OPT_BIND( bindStr[ 4], configKeyStart ),
@@ -480,6 +525,11 @@ void optmenu_draw(void) {
     gDPSetEnvColor(gDisplayListHead++, 255, 255, 255, 255);
     print_generic_string(72, 132 - (32 * (currentMenu->select - currentMenu->scroll)), optSmallStr[2]);
     print_generic_string(232, 132 - (32 * (currentMenu->select - currentMenu->scroll)), optSmallStr[3]);
+#ifdef CAPI_SDL2
+    if (controller_sdl_is_identifying()) {
+        optmenu_draw_text(160, 18, controllerOptionStr[2], 1);
+    }
+#endif
     gSPDisplayList(gDisplayListHead++, dl_ia_text_end);
 }
 
@@ -524,6 +574,12 @@ void optmenu_toggle(void) {
 }
 
 void optmenu_check_buttons(void) {
+#ifdef CAPI_SDL2
+    if (controller_sdl_is_identifying()) {
+        return;
+    }
+#endif
+
     if (optmenu_binding) {
         u32 key = controller_get_raw_key();
         if (key != VK_INVALID) {
