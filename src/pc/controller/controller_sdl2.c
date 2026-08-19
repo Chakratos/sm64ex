@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <limits.h>
 #include <math.h>
 
 #include <SDL2/SDL.h>
@@ -27,6 +28,7 @@
 #define MAX_MOUSEBUTTONS 8 // arbitrary
 #define MAX_JOYBUTTONS 32  // arbitrary; includes virtual keys for triggers
 #define AXIS_THRESHOLD (30 * 256)
+#define CONTROLLER_IDENTIFY_AXIS_THRESHOLD 24576
 
 int mouse_x;
 int mouse_y;
@@ -39,6 +41,16 @@ static bool init_ok;
 static bool haptics_enabled;
 static SDL_GameController *sdl_cntrl;
 static SDL_Haptic *sdl_haptic;
+static unsigned int opened_controller_slot;
+static unsigned int applied_controller_slot = UINT_MAX;
+static unsigned int last_missing_controller_slot = UINT_MAX;
+
+static SDL_GameController *identify_controllers[MAX_CONTROLLER_SLOTS] = { NULL };
+static unsigned int identify_highest_slot;
+static int identify_known_joystick_count = -1;
+static bool identify_active;
+static bool identify_waiting_for_neutral;
+static bool wait_for_selected_neutral;
 
 static u32 num_joy_binds = 0;
 static u32 num_mouse_binds = 0;
@@ -88,6 +100,132 @@ static void controller_sdl_bind(void) {
     controller_add_binds(START_BUTTON, configKeyStart);
 }
 
+static void controller_sdl_close_active(void) {
+    if (sdl_haptic != NULL) {
+        SDL_HapticClose(sdl_haptic);
+        sdl_haptic = NULL;
+    }
+    if (sdl_cntrl != NULL) {
+        SDL_GameControllerClose(sdl_cntrl);
+        sdl_cntrl = NULL;
+    }
+    opened_controller_slot = 0;
+    bzero(joy_buttons, sizeof(joy_buttons));
+    last_joybutton = VK_INVALID;
+}
+
+static void controller_sdl_identify_cleanup(void) {
+    for (unsigned int i = 0; i < MAX_CONTROLLER_SLOTS; ++i) {
+        if (identify_controllers[i] != NULL) {
+            SDL_GameControllerClose(identify_controllers[i]);
+            identify_controllers[i] = NULL;
+        }
+    }
+    identify_highest_slot = 0;
+    identify_known_joystick_count = -1;
+    identify_waiting_for_neutral = true;
+}
+
+static bool controller_sdl_has_identifying_input(SDL_GameController *controller) {
+    if (controller == NULL || !SDL_GameControllerGetAttached(controller)) {
+        return false;
+    }
+
+    for (int button = 0; button < SDL_CONTROLLER_BUTTON_MAX; ++button) {
+        if (SDL_GameControllerGetButton(controller, (SDL_GameControllerButton)button)) {
+            return true;
+        }
+    }
+
+    for (int axis = 0; axis < SDL_CONTROLLER_AXIS_MAX; ++axis) {
+        const Sint16 value = SDL_GameControllerGetAxis(controller, (SDL_GameControllerAxis)axis);
+        if (value <= -CONTROLLER_IDENTIFY_AXIS_THRESHOLD || value >= CONTROLLER_IDENTIFY_AXIS_THRESHOLD) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void controller_sdl_identify_open(void) {
+    controller_sdl_identify_cleanup();
+
+    unsigned int slot = 0;
+    const int joystick_count = SDL_NumJoysticks();
+    for (int device_index = 0; device_index < joystick_count; ++device_index) {
+        if (!SDL_IsGameController(device_index)) {
+            continue;
+        }
+
+        ++slot;
+        if (slot > MAX_CONTROLLER_SLOTS) {
+            break;
+        }
+
+        identify_controllers[slot - 1] = SDL_GameControllerOpen(device_index);
+        identify_highest_slot = slot;
+        if (identify_controllers[slot - 1] != NULL) {
+            printf("controller slot %u: %s\n", slot, SDL_GameControllerName(identify_controllers[slot - 1]));
+        }
+    }
+
+    identify_known_joystick_count = joystick_count;
+    identify_waiting_for_neutral = true;
+}
+
+void controller_sdl_begin_identify(void) {
+    if (!init_ok) {
+        return;
+    }
+
+    controller_sdl_close_active();
+    controller_sdl_identify_open();
+    wait_for_selected_neutral = false;
+    identify_active = true;
+    printf("controller identify: release all controllers, then press a button or move a stick on the controller to use\n");
+}
+
+bool controller_sdl_is_identifying(void) {
+    return identify_active;
+}
+
+static unsigned int controller_sdl_identify_poll(void) {
+    if (SDL_NumJoysticks() != identify_known_joystick_count) {
+        controller_sdl_identify_open();
+    }
+
+    SDL_GameControllerUpdate();
+
+    bool any_input = false;
+    for (unsigned int i = 0; i < identify_highest_slot; ++i) {
+        if (controller_sdl_has_identifying_input(identify_controllers[i])) {
+            any_input = true;
+            break;
+        }
+    }
+
+    // The A press that started detection (or another held input) must not select
+    // a controller. Arm only once every controller is neutral.
+    if (identify_waiting_for_neutral) {
+        if (!any_input) {
+            identify_waiting_for_neutral = false;
+        }
+        return 0;
+    }
+
+    if (!any_input) {
+        return 0;
+    }
+
+    for (unsigned int i = 0; i < identify_highest_slot; ++i) {
+        if (controller_sdl_has_identifying_input(identify_controllers[i])) {
+            return i + 1;
+        }
+    }
+
+    return 0;
+}
+
 static void controller_sdl_init(void) {
     // try loading an external gamecontroller mapping file
     uint64_t gcsize = 0;
@@ -116,6 +254,11 @@ static void controller_sdl_init(void) {
 
     SDL_GetRelativeMouseState(&mouse_x, &mouse_y);
 
+    if (configControllerIndex > MAX_CONTROLLER_SLOTS) {
+        fprintf(stderr, "controller_index %u is out of range; resetting to Auto\n", configControllerIndex);
+        configControllerIndex = 0;
+    }
+
     controller_sdl_bind();
 
     init_ok = true;
@@ -139,6 +282,49 @@ static SDL_Haptic *controller_sdl_init_haptics(const int joy) {
 
     printf("controller %s has haptics support, rumble enabled\n", SDL_JoystickNameForIndex(joy));
     return hap;
+}
+
+static bool controller_sdl_open_selected(void) {
+    const unsigned int requested_slot = configControllerIndex;
+    unsigned int slot = 0;
+
+    for (int device_index = 0; device_index < SDL_NumJoysticks(); ++device_index) {
+        if (!SDL_IsGameController(device_index)) {
+            continue;
+        }
+
+        ++slot;
+        if (requested_slot != 0 && slot != requested_slot) {
+            continue;
+        }
+
+        sdl_cntrl = SDL_GameControllerOpen(device_index);
+        if (sdl_cntrl != NULL) {
+            opened_controller_slot = slot;
+            applied_controller_slot = requested_slot;
+            last_missing_controller_slot = UINT_MAX;
+            sdl_haptic = controller_sdl_init_haptics(device_index);
+            printf("using controller slot %u: %s\n", opened_controller_slot, SDL_GameControllerName(sdl_cntrl));
+            return true;
+        }
+
+        // Auto keeps searching if a controller that SDL considered compatible
+        // fails to open. A fixed slot is strict and never falls back.
+        if (requested_slot == 0) {
+            continue;
+        }
+        break;
+    }
+
+    applied_controller_slot = requested_slot;
+    if (requested_slot != 0 && last_missing_controller_slot != requested_slot) {
+        fprintf(stderr,
+                "controller slot %u is not available; strict selection will not fall back to another controller\n",
+                requested_slot);
+        last_missing_controller_slot = requested_slot;
+    }
+
+    return false;
 }
 
 static inline void update_button(const int i, const bool new) {
@@ -171,26 +357,44 @@ static void controller_sdl_read(OSContPad *pad) {
 
     SDL_GameControllerUpdate();
 
+    if (identify_active) {
+        const unsigned int detected_slot = controller_sdl_identify_poll();
+        if (detected_slot != 0) {
+            configControllerIndex = detected_slot;
+            identify_active = false;
+            controller_sdl_identify_cleanup();
+            applied_controller_slot = UINT_MAX;
+            wait_for_selected_neutral = true;
+            printf("controller identify: selected controller slot %u\n", detected_slot);
+        }
+        // Consume the identifying input. Normal controller input resumes next frame.
+        return;
+    }
+
+    if (applied_controller_slot != configControllerIndex) {
+        controller_sdl_close_active();
+        applied_controller_slot = configControllerIndex;
+    }
+
     if (sdl_cntrl != NULL && !SDL_GameControllerGetAttached(sdl_cntrl)) {
-        SDL_HapticClose(sdl_haptic);
-        SDL_GameControllerClose(sdl_cntrl);
-        sdl_cntrl = NULL;
-        sdl_haptic = NULL;
+        controller_sdl_close_active();
     }
 
     if (sdl_cntrl == NULL) {
-        for (int i = 0; i < SDL_NumJoysticks(); i++) {
-            if (SDL_IsGameController(i)) {
-                sdl_cntrl = SDL_GameControllerOpen(i);
-                if (sdl_cntrl != NULL) {
-                    sdl_haptic = controller_sdl_init_haptics(i);
-                    break;
-                }
-            }
-        }
-        if (sdl_cntrl == NULL) {
+        if (!controller_sdl_open_selected()) {
             return;
         }
+    }
+
+    // Do not let the input used for identification immediately activate an
+    // option in the menu. Resume only after the selected controller is neutral.
+    if (wait_for_selected_neutral) {
+        if (controller_sdl_has_identifying_input(sdl_cntrl)) {
+            return;
+        }
+        wait_for_selected_neutral = false;
+        bzero(joy_buttons, sizeof(joy_buttons));
+        return;
     }
 
     int16_t leftx = SDL_GameControllerGetAxis(sdl_cntrl, SDL_CONTROLLER_AXIS_LEFTX);
@@ -270,7 +474,7 @@ static void controller_sdl_rumble_play(f32 strength, f32 length) {
     else {
 #if SDL_VERSION_ATLEAST(2,0,18)
         uint16_t scaled_strength = strength * pow(2, 16) - 1;
-        if (SDL_GameControllerHasRumble(sdl_cntrl) == SDL_TRUE) {
+        if (sdl_cntrl != NULL && SDL_GameControllerHasRumble(sdl_cntrl) == SDL_TRUE) {
             SDL_GameControllerRumble(sdl_cntrl, scaled_strength, scaled_strength, (u32)(length * 1000.0f));
         }
 #endif
@@ -283,7 +487,7 @@ static void controller_sdl_rumble_stop(void) {
     }
     else {
 #if SDL_VERSION_ATLEAST(2,0,18)
-        if (SDL_GameControllerHasRumble(sdl_cntrl) == SDL_TRUE) {
+        if (sdl_cntrl != NULL && SDL_GameControllerHasRumble(sdl_cntrl) == SDL_TRUE) {
             SDL_GameControllerRumble(sdl_cntrl, 0, 0, 0);
         }
 #endif
@@ -308,11 +512,11 @@ static u32 controller_sdl_rawkey(void) {
 }
 
 static void controller_sdl_shutdown(void) {
+    identify_active = false;
+    controller_sdl_identify_cleanup();
+
     if (SDL_WasInit(SDL_INIT_GAMECONTROLLER)) {
-        if (sdl_cntrl) {
-            SDL_GameControllerClose(sdl_cntrl);
-            sdl_cntrl = NULL;
-        }
+        controller_sdl_close_active();
         SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
     }
 
