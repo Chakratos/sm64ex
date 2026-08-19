@@ -4,42 +4,55 @@ This fork adds process-local SDL controller selection for setups where multiple 
 
 ## Recommended setup for two identical controllers
 
-Set these environment variables for the SM64AP process:
+Keep background controller input enabled for the SM64AP process:
 
 ```text
 SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1
-SM64AP_CONTROLLER=detect
 ```
 
-When SM64 starts in `detect` mode, release all controllers first. Then press a button or move a stick clearly on the physical controller that this SM64 instance should use. The identifying input is consumed; normal game input starts on the next frame.
+Then:
 
-The selected controller is locked to this SM64 process. The other controller is ignored by SM64.
+1. Start SM64AP with both controllers connected.
+2. Open **Options -> Controls**.
+3. Select **Identify Controller**.
+4. Release all controllers.
+5. Press a button or move a stick clearly on the physical controller that SM64AP should use.
+6. The **Controller** option changes to the detected slot, for example **Controller 2**.
+7. Exit the options menu to save the setting.
 
-## Fixed controller slot
+The identifying input is consumed. SM64 waits until the selected controller is neutral before normal input resumes, so the identification button press cannot accidentally activate another menu option.
 
-If the SDL slot is already known, detection can be skipped:
+## Controller option
+
+The Controls menu provides:
+
+- `Auto` - legacy behavior; use the first SDL game controller that can be opened.
+- `Controller 1` through `Controller 8` - use exactly that SDL game-controller slot.
+- `Identify Controller` - determine the slot from the next physical controller that produces input.
+
+A fixed slot is **strict**. If it is unavailable, SM64 does not silently fall back to Controller 1. This prevents another player's controller from accidentally taking over SM64.
+
+## Persistence
+
+The selection is stored in `sm64config.txt`:
 
 ```text
-SM64AP_CONTROLLER=2
+controller_index 0
 ```
 
-Supported values are `1` through `8`.
+`0` means Auto. Values `1` through `8` select that controller slot.
 
-A fixed slot is **strict**: if that slot is unavailable, SM64 does not silently fall back to controller 1. This is intentional so another player/game cannot accidentally begin controlling SM64.
+## Hades + SM64AP on one PC
 
-## Legacy behavior
+For the intended two-player setup:
 
-If `SM64AP_CONTROLLER` is unset, empty, or set to `auto`, behavior remains unchanged: SM64 opens the first SDL game controller it can use.
-
-```text
-SM64AP_CONTROLLER=auto
-```
-
-`detect`, `identify`, and `prompt` are accepted aliases for interactive detection.
+- Hades keeps Controller 1.
+- SM64AP is identified/set to Controller 2.
+- `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1` allows SM64AP to continue receiving its selected controller while its window is unfocused.
 
 ## Notes
 
 - Controller slots are counted only among devices SDL recognizes as game controllers.
-- Two controllers with the same model/name are supported because `detect` selects by the physical controller that produced the identifying input, not by controller name or GUID.
-- Controller device order can change after unplugging/replugging devices. Use `detect` when you do not want to rely on a stable slot number.
-- No GitHub Actions workflow is required for this feature.
+- Two identical controller models are supported because **Identify Controller** chooses the physical device that actually produces the identifying input, not by controller name or GUID.
+- Controller device order can change after unplugging/replugging devices. Run **Identify Controller** again if needed.
+- No GitHub Actions workflow is added or required for this feature.
